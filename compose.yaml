@@ -9,7 +9,6 @@ services:
       - "127.0.0.1:55432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./schema.sql:/docker-entrypoint-initdb.d/01-products.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "products", "-d", "products"]
       interval: 2s

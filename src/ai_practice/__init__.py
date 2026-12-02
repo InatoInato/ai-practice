@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from ai-practice!")
+"""Product ingestion and inventory analytics service."""

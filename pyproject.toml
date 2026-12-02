@@ -1,25 +1,35 @@
 [project]
 name = "ai-practice"
 version = "0.1.0"
-description = "Add your description here"
+description = "Product ingestion and inventory analytics API"
 readme = "README.md"
 authors = [
     { name = "InatoInato", email = "diasmuratbekff@gmail.com" }
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "alembic>=1.17,<2",
     "apscheduler>=3.11,<4",
+    "fastapi>=0.121,<1",
     "httpx>=0.28,<1",
     "openai>=3.60.0",
     "psycopg[binary]>=3.3,<4",
     "pydantic>=2.12,<3",
+    "sqlalchemy>=2.0,<2.1",
+    "uvicorn>=0.34,<1",
 ]
 
 [dependency-groups]
 dev = ["pytest>=8,<10"]
 
 [project.scripts]
-ai-practice = "ai_practice:main"
+ai-practice = "ai_practice.api.main:main"
+ingest-products = "ai_practice.ingestion.fetcher:main"
+schedule-ingestion = "ai_practice.ingestion.scheduler:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
 
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14.0"]
