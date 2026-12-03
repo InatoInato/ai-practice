@@ -10,6 +10,9 @@ src/ai_practice/
 │   ├── main.py         # FastAPI app, error handlers, server command
 │   ├── routes.py       # GET /products and GET /analytics/inventory
 │   └── schemas.py      # JSON response models
+├── ai/
+│   ├── config.py       # Gemini environment settings
+│   └── gemini.py       # System instruction, SDK calls, errors, usage logs
 ├── db/
 │   ├── connection.py   # PostgreSQL configuration and SQLAlchemy engine
 │   ├── tables.py       # Product table and constraints
@@ -68,10 +71,10 @@ Ingestion starts immediately and runs every 10 minutes while the process is runn
 Start FastAPI with PostgreSQL running and migrations applied.
 
 ```sh
-uv run --env-file .env ai-practice
+make run
 ```
 
-Open [API docs](http://127.0.0.1:8000/docs) to try both routes in your browser.
+Open [API docs](http://127.0.0.1:8000/docs) to try the endpoints in your browser.
 
 In another terminal, request the saved products.
 
@@ -90,6 +93,37 @@ curl -fsS http://127.0.0.1:8000/analytics/inventory
 The response includes `total_products`, `total_inventory_value` (the sum of price × stock), `average_product_price`, `low_stock_products` (stock below 10), and `top_products`. The top list contains up to five products with their ID, title, price, stock, and inventory value. It sorts by inventory value from highest to lowest, then by ID for ties.
 
 Monetary values are decimal strings. For an empty table, the counts are zero, total inventory value is `"0"`, average product price is `null`, and the top list is `[]`.
+
+### Ask Gemini
+
+Add these settings to your local `.env` file, using your API key and an available Gemini model ID.
+
+```dotenv
+GEMINI_API_KEY=your-api-key
+GEMINI_MODEL=your-model-id
+GEMINI_TIMEOUT_SECONDS=30
+```
+
+The key and model are required for `POST /ask`. The timeout defaults to 30 seconds. Restart the API after editing `.env`.
+
+Use `make run` for the tested `gemini-3.5-flash-lite` model. This command sets the model before loading `.env`. To switch models, run `make run GEMINI_MODEL=your-model-id`. The default is defined in `Makefile`.
+
+The direct command `uv run --env-file .env ai-practice` uses `GEMINI_MODEL` from `.env`. `src/ai_practice/ai/config.py` reads the environment setting.
+
+```sh
+make run
+curl -fsS http://127.0.0.1:8000/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question": "What is inventory value?"}'
+```
+
+The endpoint returns `{"answer": "..."}`. Questions must be nonempty strings. The system instruction asks for concise, plain-English answers and explains that the model has no inventory database access. The integration uses the [Google Gen AI SDK](https://googleapis.github.io/python-genai/).
+
+Invalid input returns 422. Provider rate limits return 429, timeouts return 504, and failed or empty provider responses return 502. Missing or invalid environment settings return 503. Each call makes one attempt.
+
+Logs include latency in milliseconds, HTTP status, input tokens, output tokens, and the provider's total token count. Unavailable usage is logged as `None`. Provider error bodies, prompts, answers, and API keys are excluded from application logs.
+
+Run the mocked provider checklist with `make test-unit ARGS="-k ask -v"`. It covers success, invalid input, timeouts, rate limits, provider failures, empty responses, secret protection, and token usage.
 
 ### Use the fetcher from Python
 

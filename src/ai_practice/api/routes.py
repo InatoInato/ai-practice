@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
-from ai_practice.api.schemas import InventoryAnalytics, ProductResponse
+from ai_practice.ai.gemini import ask
+from ai_practice.api.schemas import AskRequest, AskResponse, InventoryAnalytics, ProductResponse
 from ai_practice.db.products import get_inventory_analytics, list_products
 
 router = APIRouter()
@@ -14,3 +15,8 @@ def products() -> list[dict]:
 @router.get("/analytics/inventory", response_model=InventoryAnalytics)
 def inventory_analytics() -> dict:
     return get_inventory_analytics()
+
+
+@router.post("/ask", response_model=AskResponse)
+async def ask_question(request: AskRequest) -> AskResponse:
+    return AskResponse(answer=await ask(request.question))
