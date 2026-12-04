@@ -1,6 +1,6 @@
 [project]
 name = "ai-practice"
-version = "0.1.0"
+version = "0.2.0"
 description = "Product ingestion and inventory analytics API"
 readme = "README.md"
 authors = [

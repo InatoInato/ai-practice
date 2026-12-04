@@ -4,6 +4,9 @@ from sqlalchemy.dialects.postgresql import ARRAY, insert
 from ai_practice.db import connection
 from ai_practice.db.tables import products_table
 
+LOW_STOCK_THRESHOLD = 10
+TOOL_PRODUCT_LIMIT = 20
+
 insert_product = insert(products_table)
 UPSERT_PRODUCT = insert_product.on_conflict_do_update(
     index_elements=[products_table.c.id],
@@ -29,7 +32,7 @@ INVENTORY_ANALYTICS = text("""
         count(*) AS total_products,
         COALESCE(sum(price * stock), 0)::text AS total_inventory_value,
         avg(price)::text AS average_product_price,
-        count(*) FILTER (WHERE stock < 10) AS low_stock_products,
+        count(*) FILTER (WHERE stock < :low_stock_threshold) AS low_stock_products,
         (
             SELECT COALESCE(jsonb_agg(
                 jsonb_build_object(
@@ -75,4 +78,32 @@ def list_products() -> list[dict]:
 
 def get_inventory_analytics() -> dict:
     with connection.engine.connect() as database:
-        return dict(database.execute(INVENTORY_ANALYTICS).mappings().one())
+        row = database.execute(INVENTORY_ANALYTICS, {"low_stock_threshold": LOW_STOCK_THRESHOLD})
+        return dict(row.mappings().one())
+
+
+def search_products(name: str) -> dict:
+    statement = (
+        select(products_table)
+        .where(products_table.c.title.icontains(name, autoescape=True))
+        .order_by(products_table.c.id)
+    )
+    return _read_tool_products(statement)
+
+
+def get_low_stock() -> dict:
+    statement = (
+        select(products_table)
+        .where(products_table.c.stock < LOW_STOCK_THRESHOLD)
+        .order_by(products_table.c.stock, products_table.c.id)
+    )
+    return _read_tool_products(statement)
+
+
+def _read_tool_products(statement) -> dict:
+    with connection.engine.connect() as database:
+        rows = database.execute(statement.limit(TOOL_PRODUCT_LIMIT + 1)).mappings().all()
+    return {
+        "products": [dict(row, price=format(row["price"], "f")) for row in rows[:TOOL_PRODUCT_LIMIT]],
+        "truncated": len(rows) > TOOL_PRODUCT_LIMIT,
+    }

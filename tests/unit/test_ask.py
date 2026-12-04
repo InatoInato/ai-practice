@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError, TimeoutError as DatabasePoolTimeout
 
 from ai_practice.ai import gemini
 
@@ -57,7 +58,7 @@ def usage_log(caplog):
     return [record for record in caplog.records if record.name == gemini.__name__][-1]
 
 
-def test_success_sends_model_system_instruction_and_timeout(client, provider, caplog):
+def test_success_sends_model_system_instruction_and_timeout(client, provider, caplog, tool_handlers):
     handler = Mock(return_value=httpx.Response(200, json=MODEL_RESPONSE))
     calls = provider(handler)
     response = client.post("/ask", json={"question": "  Explain inventory.  "})
@@ -68,6 +69,18 @@ def test_success_sends_model_system_instruction_and_timeout(client, provider, ca
     body = json.loads(request.content)
     assert body["contents"][0]["parts"] == [{"text": "Explain inventory."}]
     assert body["systemInstruction"]["parts"] == [{"text": gemini.SYSTEM_INSTRUCTION}]
+    assert body["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+    declarations = {tool["name"]: tool for tool in body["tools"][0]["functionDeclarations"]}
+    assert set(declarations) == {"get_inventory_stats", "search_products", "get_low_stock"}
+    for name in ("get_inventory_stats", "get_low_stock"):
+        assert declarations[name]["parameters_json_schema"]["properties"] == {}
+    search_schema = declarations["search_products"]["parameters_json_schema"]
+    assert search_schema["required"] == ["name"]
+    assert search_schema["properties"]["name"]["type"] == "string"
+    assert search_schema["additionalProperties"] is False
+    assert handler.call_count == 1
+    for tool in tool_handlers.values():
+        tool.assert_not_called()
     assert "/models/test-model:generateContent" in str(request.url)
     assert calls[0]["http_options"].timeout == 1000
     assert calls[0]["http_options"].retry_options.attempts == 1
@@ -229,3 +242,178 @@ def test_invalid_configuration_returns_service_unavailable(client, provider, mon
     assert response.status_code == 503
     assert response.json() == {"error": "AI provider is not configured"}
     handler.assert_not_called()
+
+
+def tool_part(name, args=None):
+    call = {"name": name, "id": "call-17"}
+    if args is not None:
+        call["args"] = args
+    return {"functionCall": call, "thoughtSignature": "c2lnbmF0dXJl"}
+
+
+def model_tool_response(*parts):
+    return {
+        "candidates": [{"content": {"role": "model", "parts": list(parts)}}],
+        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 8, "totalTokenCount": 30},
+    }
+
+
+@pytest.fixture
+def tool_handlers(monkeypatch):
+    handlers = {}
+    for name, (description, arguments, _) in gemini.INVENTORY_TOOLS.items():
+        handler = Mock()
+        monkeypatch.setitem(gemini.INVENTORY_TOOLS, name, (description, arguments, handler))
+        handlers[name] = handler
+    return handlers
+
+
+@pytest.mark.parametrize("name,raw_args,arguments,result", [
+    ("get_inventory_stats", None, {}, {"total_products": 3, "total_inventory_value": "12.3400"}),
+    ("search_products", {"name": "  Lens  "}, {"name": "Lens"}, {
+        "products": [{"id": 1, "title": "Camera lens", "price": "12.3400", "stock": 9}],
+        "truncated": False,
+    }),
+    ("get_low_stock", {}, {}, {"products": [], "truncated": False}),
+])
+def test_tool_dispatch_preserves_context_and_logs_both_turns(
+    client, provider, caplog, tool_handlers, name, raw_args, arguments, result
+):
+    selected = model_tool_response({"text": "Private reasoning.", "thought": True}, tool_part(name, raw_args))
+    handler = Mock(side_effect=[httpx.Response(200, json=selected), httpx.Response(200, json=MODEL_RESPONSE)])
+    provider(handler)
+    tool_handlers[name].return_value = result
+
+    response = client.post("/ask", json={"question": "Check our products."})
+
+    assert response.status_code == 200
+    assert response.json() == {"answer": "A clear answer."}
+    assert handler.call_count == 2
+    for tool_name, tool in tool_handlers.items():
+        if tool_name == name:
+            tool.assert_called_once_with(**arguments)
+        else:
+            tool.assert_not_called()
+
+    first, second = [json.loads(call.args[0].content) for call in handler.call_args_list]
+    user_turn, model_turn, tool_turn = second["contents"]
+    assert first["contents"] == [user_turn]
+    assert user_turn == {"role": "user", "parts": [{"text": "Check our products."}]}
+    assert model_turn == selected["candidates"][0]["content"]
+    assert tool_turn == {"role": "user", "parts": [{"functionResponse": {
+        "name": name, "id": "call-17", "response": {"output": result},
+    }}]}
+    assert second["toolConfig"]["functionCallingConfig"]["mode"] == "NONE"
+
+    records = [record for record in caplog.records if getattr(record, "tool_name", None) == name]
+    assert len(records) == 2
+    assert records[1].tool_status == "success"
+    assert records[1].tool_latency_ms >= 0
+    assert all(text not in caplog.text for text in (
+        "Check our products.", "Private reasoning.", "A clear answer.", "12.3400", "Lens", FAKE_API_KEY,
+    ))
+    usage = usage_log(caplog)
+    assert usage.gemini_turn_usage == [
+        {"input_tokens": 20, "output_tokens": 8, "total_tokens": 30},
+        {"input_tokens": 11, "output_tokens": 7, "total_tokens": 23},
+    ]
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (31, 15, 53)
+
+
+@pytest.mark.parametrize("name,args", [
+    ("unregistered-" + FAKE_API_KEY, {}),
+    ("search_products", {}),
+    ("search_products", {"name": " \t "}),
+    ("search_products", {"name": "x" * 201}),
+    ("search_products", {"name": 12}),
+    ("search_products", {"name": None}),
+    ("search_products", ["Lens"]),
+    ("search_products", {"name": "a\0b"}),
+    ("search_products", {"name": "Lens", "extra": FAKE_API_KEY}),
+    ("get_low_stock", {"threshold": 25}),
+    ("get_inventory_stats", {"extra": FAKE_API_KEY}),
+])
+def test_invalid_tool_never_reaches_database(client, provider, caplog, tool_handlers, name, args):
+    handler = Mock(return_value=httpx.Response(200, json=model_tool_response(tool_part(name, args))))
+    provider(handler)
+
+    response = client.post("/ask", json={"question": "Check our products."})
+
+    assert response.status_code == 502
+    assert handler.call_count == 1
+    assert FAKE_API_KEY not in caplog.text + response.text
+    for tool in tool_handlers.values():
+        tool.assert_not_called()
+
+
+def test_multiple_first_turn_tool_calls_are_rejected_before_dispatch(client, provider, tool_handlers):
+    body = model_tool_response(tool_part("get_inventory_stats"), tool_part("get_low_stock"))
+    handler = Mock(return_value=httpx.Response(200, json=body))
+    provider(handler)
+
+    response = client.post("/ask", json={"question": "Check our products."})
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "AI provider requested more than one tool"}
+    assert handler.call_count == 1
+    for tool in tool_handlers.values():
+        tool.assert_not_called()
+
+
+def test_repeated_tool_is_rejected_even_if_second_turn_contains_text(client, provider, tool_handlers):
+    first = model_tool_response(tool_part("get_inventory_stats"))
+    second = model_tool_response({"text": "Partial answer"}, tool_part("get_low_stock"))
+    handler = Mock(side_effect=[httpx.Response(200, json=first), httpx.Response(200, json=second)])
+    provider(handler)
+    tool_handlers["get_inventory_stats"].return_value = {"total_products": 3}
+
+    response = client.post("/ask", json={"question": "Check our products."})
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "AI provider requested another tool"}
+    assert handler.call_count == 2
+    tool_handlers["get_inventory_stats"].assert_called_once_with()
+    tool_handlers["get_low_stock"].assert_not_called()
+
+
+@pytest.mark.parametrize("error", [
+    OperationalError("SELECT private_data", {}, ValueError(FAKE_API_KEY)),
+    DatabasePoolTimeout(FAKE_API_KEY),
+])
+def test_database_failure_ends_request_without_sending_error_to_gemini(
+    client, provider, caplog, tool_handlers, error
+):
+    body = model_tool_response(tool_part("get_low_stock"))
+    handler = Mock(return_value=httpx.Response(200, json=body))
+    provider(handler)
+    tool_handlers["get_low_stock"].side_effect = error
+
+    response = client.post("/ask", json={"question": "What is low in stock?"})
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "Database unavailable"}
+    assert handler.call_count == 1
+    tool_handlers["get_low_stock"].assert_called_once_with()
+    assert any(getattr(record, "tool_status", None) == "database_unavailable" for record in caplog.records)
+    assert FAKE_API_KEY not in caplog.text + response.text
+    assert "private_data" not in caplog.text + response.text
+    assert usage_log(caplog).total_tokens == 30
+
+
+@pytest.mark.parametrize("provider_code,expected", [(429, 429), (500, 502), (504, 504), (200, 502)])
+def test_second_provider_failure_never_reexecutes_tool(client, provider, caplog, tool_handlers, provider_code, expected):
+    body = model_tool_response(tool_part("get_low_stock"))
+    final = {"error": {"code": provider_code, "message": FAKE_API_KEY}} if provider_code != 200 else {}
+    handler = Mock(side_effect=[httpx.Response(200, json=body), httpx.Response(provider_code, json=final)])
+    provider(handler)
+    tool_handlers["get_low_stock"].return_value = {"products": [], "truncated": False}
+
+    response = client.post("/ask", json={"question": "What is low in stock?"})
+
+    assert response.status_code == expected
+    assert handler.call_count == 2
+    tool_handlers["get_low_stock"].assert_called_once_with()
+    assert FAKE_API_KEY not in caplog.text + response.text
+    usage = usage_log(caplog)
+    assert usage.gemini_turn_usage[0]["total_tokens"] == 30
+    assert usage.status_code == expected

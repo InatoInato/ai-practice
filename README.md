@@ -12,7 +12,8 @@ src/ai_practice/
 │   └── schemas.py      # JSON response models
 ├── ai/
 │   ├── config.py       # Gemini environment settings
-│   └── gemini.py       # System instruction, SDK calls, errors, usage logs
+│   ├── gemini.py       # SDK calls, manual tool execution, errors, usage logs
+│   └── tools.py        # Inventory tool declarations and argument validation
 ├── db/
 │   ├── connection.py   # PostgreSQL configuration and SQLAlchemy engine
 │   ├── tables.py       # Product table and constraints
@@ -104,7 +105,7 @@ GEMINI_MODEL=your-model-id
 GEMINI_TIMEOUT_SECONDS=30
 ```
 
-The key and model are required for `POST /ask`. The timeout defaults to 30 seconds. Restart the API after editing `.env`.
+The key and model are required for `POST /ask`. The timeout defaults to 30 seconds per Gemini request. A tool question can make two Gemini requests and also wait for PostgreSQL. Restart the API after editing `.env`.
 
 Use `make run` for the tested `gemini-3.5-flash-lite` model. This command sets the model before loading `.env`. To switch models, run `make run GEMINI_MODEL=your-model-id`. The default is defined in `Makefile`.
 
@@ -114,16 +115,24 @@ The direct command `uv run --env-file .env ai-practice` uses `GEMINI_MODEL` from
 make run
 curl -fsS http://127.0.0.1:8000/ask \
   -H 'Content-Type: application/json' \
-  -d '{"question": "What is inventory value?"}'
+  -d '{"question": "Which products are low in stock?"}'
 ```
 
-The endpoint returns `{"answer": "..."}`. Questions must be nonempty strings. The system instruction asks for concise, plain-English answers and explains that the model has no inventory database access. The integration uses the [Google Gen AI SDK](https://googleapis.github.io/python-genai/).
+The endpoint returns `{"answer": "..."}`. Questions must be nonempty strings. Gemini can answer directly or request one of three inventory tools using the [Google Gen AI SDK](https://googleapis.github.io/python-genai/).
 
-Invalid input returns 422. Provider rate limits return 429, timeouts return 504, and failed or empty provider responses return 502. Missing or invalid environment settings return 503. Each call makes one attempt.
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `get_inventory_stats` | None | The same totals and top products as `/analytics/inventory`. |
+| `search_products` | `name`, a string of 1–200 characters after trimming | Case insensitive, literal title matches ordered by ID. |
+| `get_low_stock` | None | Products with fewer than 10 units, ordered by stock, then ID. |
 
-Logs include latency in milliseconds, HTTP status, input tokens, output tokens, and the provider's total token count. Unavailable usage is logged as `None`. Provider error bodies, prompts, answers, and API keys are excluded from application logs.
+Search and low stock results contain up to 20 products and indicate whether there were more matches. Python validates and runs the registered read query, then sends its result to Gemini along with the original question and Gemini's original tool request. Gemini uses that result to write the answer. The SDK's automatic function execution is disabled. Each `/ask` request can execute one tool at most, and each Gemini request makes one attempt.
 
-Run the mocked provider checklist with `make test-unit ARGS="-k ask -v"`. It covers success, invalid input, timeouts, rate limits, provider failures, empty responses, secret protection, and token usage.
+Invalid HTTP input returns 422. Provider rate limits return 429 and timeouts return 504. Invalid tool requests, repeated tool requests, and failed or empty provider responses return 502. Database failures and invalid or missing settings return 503.
+
+Logs record selected registered tools, execution status, tool latency, and overall latency and HTTP status. Request logs include token counts for each returned Gemini turn and totals where counts are available. Logs omit prompts, tool arguments, tool results, provider error bodies, answers, and API keys.
+
+Run the mocked provider tests with `make test-unit ARGS="-k ask -v"`. Run `make test` for the full suite, including real PostgreSQL reads with Gemini mocked.
 
 ### Use the fetcher from Python
 

@@ -1,4 +1,5 @@
 import logging
+from importlib.metadata import version
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -12,7 +13,7 @@ from ai_practice.ai.gemini import AskError
 from ai_practice.api.routes import router
 from ai_practice.db.connection import database_error_message
 
-app = FastAPI(title="Products API", redirect_slashes=False)
+app = FastAPI(title="Products API", version=version("ai-practice"), redirect_slashes=False)
 app.include_router(router)
 logger = logging.getLogger(__name__)
 
