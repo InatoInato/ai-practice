@@ -15,5 +15,36 @@ services:
       timeout: 3s
       retries: 15
 
+  api:
+    profiles: [telegram]
+    build: .
+    environment:
+      DATABASE_URL: host=db port=5432 dbname=products user=products
+      PGPASSWORD: ${PGPASSWORD:?Set PGPASSWORD in .env}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_TIMEOUT_SECONDS: ${GEMINI_TIMEOUT_SECONDS:-30}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/openapi.json', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  telegram-bot:
+    profiles: [telegram]
+    build: .
+    command: [telegram-bot]
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      ASK_API_URL: http://api:8000/ask
+      ASK_TIMEOUT_SECONDS: ${ASK_TIMEOUT_SECONDS:-75}
+    depends_on:
+      api:
+        condition: service_healthy
+
 volumes:
   postgres_data:

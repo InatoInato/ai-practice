@@ -22,11 +22,12 @@ class Product(BaseModel):
     title: str = Field(pattern=r"\S", strict=True)
     price: Decimal = Field(ge=0, allow_inf_nan=False)
     stock: int = Field(ge=0, strict=True)
+    category: str | None = Field(default=None, pattern=r"\S", strict=True)
 
 
 def validate_product(item: object, position: int) -> dict | None:
     try:
-        return Product.model_validate(item).model_dump()
+        return Product.model_validate(item).model_dump(exclude_unset=True)
     except ValidationError as exc:
         fields = ", ".join(
             str(error["loc"][0]) if error["loc"] else "record"

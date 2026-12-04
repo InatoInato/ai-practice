@@ -8,8 +8,11 @@ from ai_practice.ai import gemini
 from ai_practice.db import products
 
 
-def product(product_id, title, *, stock=5, price="12.340000000000000001"):
-    return {"id": product_id, "title": title, "price": Decimal(price), "stock": stock}
+def product(product_id, title, *, stock=5, price="12.340000000000000001", category=None):
+    row = {"id": product_id, "title": title, "price": Decimal(price), "stock": stock}
+    if category is not None:
+        row["category"] = category
+    return row
 
 
 def public_product(row):
@@ -27,6 +30,7 @@ def test_search_uses_case_insensitive_substrings_and_returns_exact_prices(postgr
 
     assert products.search_products("mUg") == {
         "products": [public_product(first), public_product(second)],
+        "total_count": 2,
         "truncated": False,
     }
 
@@ -50,6 +54,7 @@ def test_search_treats_special_characters_as_literal_input(
 
     assert products.search_products(name) == {
         "products": [public_product(matching)],
+        "total_count": 1,
         "truncated": False,
     }
     assert postgres.exec_driver_sql(
@@ -64,6 +69,7 @@ def test_search_caps_ordered_matches_and_reports_an_extra_row(postgres, match_co
 
     assert products.search_products("mug") == {
         "products": [public_product(row) for row in matches[:20]],
+        "total_count": match_count,
         "truncated": match_count > 20,
     }
 
@@ -104,12 +110,12 @@ def test_low_stock_caps_ordered_matches_and_reports_an_extra_row(postgres, match
 
 def test_inventory_tools_return_empty_results_when_no_rows_match(postgres):
     empty = {"products": [], "truncated": False}
-    assert products.search_products("saucer") == empty
+    assert products.search_products("saucer") == {**empty, "total_count": 0}
     assert products.get_low_stock() == empty
 
     products.store_products([product(1, "Travel cup", stock=10)])
 
-    assert products.search_products("saucer") == empty
+    assert products.search_products("saucer") == {**empty, "total_count": 0}
     assert products.get_low_stock() == empty
 
 
@@ -141,7 +147,7 @@ def test_ask_sends_real_postgres_search_result_to_gemini(client, postgres, monke
         assert function_response["name"] == tool_call["name"]
         assert function_response["id"] == tool_call["id"]
         result = function_response["response"]["output"]
-        assert result == {"products": [public_product(matching)], "truncated": False}
+        assert result == {"products": [public_product(matching)], "total_count": 1, "truncated": False}
         row = result["products"][0]
         answer = f"{row['title']} has {row['stock']} units in stock."
         return httpx.Response(200, json={"candidates": [{
@@ -159,3 +165,62 @@ def test_ask_sends_real_postgres_search_result_to_gemini(client, postgres, monke
     assert response.status_code == 200
     assert response.json() == {"answer": "Aubergine Enamel Mug has 7 units in stock."}
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("filters", "ids"), [
+    ({}, [1, 2, 3, 4, 5]),
+    ({"name": "mUG"}, [1, 2, 3, 5]),
+    ({"category": "HOME-GOODS"}, [1, 2, 4, 5]),
+    ({"min_price": Decimal("10000")}, [2, 3, 4, 5]),
+    ({"min_price": Decimal("10000"), "min_price_inclusive": False}, [3, 4, 5]),
+    ({"max_price": Decimal("10000")}, [1, 2]),
+    ({"max_price": Decimal("10000"), "max_price_inclusive": False}, [1]),
+    ({"min_price": Decimal("10000"), "max_price": Decimal("10000")}, [2]),
+    ({"min_price": Decimal("10000"), "max_price": Decimal("10000"), "min_price_inclusive": False}, []),
+    ({"min_stock": 0, "min_stock_inclusive": False}, [2, 3, 4, 5]),
+    ({"max_stock": 8, "max_stock_inclusive": False}, [1, 2, 5]),
+    ({"min_stock": 8}, [3, 4]),
+    ({"max_stock": 8}, [1, 2, 3, 5]),
+    ({
+        "name": "mug", "category": "home-goods", "min_price": Decimal("10000"),
+        "max_price": Decimal("10001"), "min_price_inclusive": False, "max_price_inclusive": False,
+        "min_stock": 4, "max_stock": 9,
+    }, [5]),
+])
+def test_search_filters_and_boundaries(postgres, filters, ids):
+    rows = [
+        product(1, "Mug", price="9999.99", category="home-goods", stock=0),
+        product(2, "Mug", price="10000", category="Home-Goods", stock=4),
+        product(3, "Mug", price="10000.01", category="outdoors", stock=8),
+        product(4, "Glass", price="10001", category="home-goods", stock=12),
+        product(5, "Mug", price="10000.000000000000000001", category="home-goods", stock=5),
+    ]
+    products.store_products(list(reversed(rows)))
+
+    assert products.search_products(**filters) == {
+        "products": [public_product(row) for row in rows if row["id"] in ids],
+        "total_count": len(ids),
+        "truncated": False,
+    }
+
+
+def test_price_count_ignores_row_limit_and_excludes_boundary(postgres):
+    matches = [product(i, f"Product {i}", price="10000.01") for i in range(3, 29)]
+    products.store_products([product(1, "Lower", price="9"), product(2, "Equal", price="10000"), *matches])
+
+    assert products.search_products(min_price=Decimal("10000"), min_price_inclusive=False) == {
+        "products": [public_product(row) for row in matches[:20]],
+        "total_count": 26,
+        "truncated": True,
+    }
+
+
+def test_search_category_treats_quotes_and_sql_like_punctuation_as_data(postgres):
+    category = "Kid's; label='A%_'"
+    exact = product(1, "A", category=category)
+    products.store_products([exact, product(2, "B", category="Kid's; label='ABC'"), product(3, "C")])
+
+    assert products.search_products(category=category.lower()) == {
+        "products": [public_product(exact)], "total_count": 1, "truncated": False,
+    }
+    assert postgres.exec_driver_sql("SELECT count(*) FROM products").scalar_one() == 3

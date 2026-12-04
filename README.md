@@ -8,7 +8,7 @@ The service fetches products from DummyJSON, validates them, and saves them in P
 src/ai_practice/
 ├── api/
 │   ├── main.py         # FastAPI app, error handlers, server command
-│   ├── routes.py       # GET /products and GET /analytics/inventory
+│   ├── routes.py       # Product, inventory, and /ask endpoints
 │   └── schemas.py      # JSON response models
 ├── ai/
 │   ├── config.py       # Gemini environment settings
@@ -18,9 +18,10 @@ src/ai_practice/
 │   ├── connection.py   # PostgreSQL configuration and SQLAlchemy engine
 │   ├── tables.py       # Product table and constraints
 │   └── products.py     # UPSERT, product listing, and analytics query
-└── ingestion/
-    ├── fetcher.py      # Fetch pages, validate products, save the batch
-    └── scheduler.py    # Run ingestion every 10 minutes
+├── ingestion/
+│   ├── fetcher.py      # Fetch pages, validate products, save the batch
+│   └── scheduler.py    # Run ingestion every 10 minutes
+└── telegram_bot.py     # Long polling and async HTTP calls to /ask
 migrations/             # Alembic environment and versioned schema changes
 tests/
 ├── conftest.py         # Shared HTTP client and mocked DummyJSON fixtures
@@ -123,16 +124,52 @@ The endpoint returns `{"answer": "..."}`. Questions must be nonempty strings. Ge
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `get_inventory_stats` | None | The same totals and top products as `/analytics/inventory`. |
-| `search_products` | `name`, a string of 1–200 characters after trimming | Case insensitive, literal title matches ordered by ID. |
+| `search_products` | Optional `name`, `category`, `min_price`, `max_price`, `min_stock`, `max_stock` | All filters are combined. Title matches are literal substrings. Category matches the full slug. Both ignore case. |
 | `get_low_stock` | None | Products with fewer than 10 units, ordered by stock, then ID. |
 
-Search and low stock results contain up to 20 products and indicate whether there were more matches. Python validates and runs the registered read query, then sends its result to Gemini along with the original question and Gemini's original tool request. Gemini uses that result to write the answer. The SDK's automatic function execution is disabled. Each `/ask` request can execute one tool at most, and each Gemini request makes one attempt.
+Search returns up to 20 products ordered by ID and a `total_count` covering all matches, even when results are truncated. No matches returns an empty list and a count of zero. Price and stock bounds include the specified number by default. Set the corresponding `*_inclusive` flag to `false` for a strict comparison. For example, prices above 10,000 use `{"min_price":10000,"min_price_inclusive":false}` with no name filter. Low stock results also contain up to 20 products.
+
+Run `alembic upgrade head` on an existing database before running the new code. The category column is nullable so older products are preserved. Run the existing ingestion command to populate categories from DummyJSON for those products.
+
+Python validates and runs the registered read query, then sends its result to Gemini along with the original question and Gemini's original tool request. Gemini uses that result to write the answer. The SDK's automatic function execution is disabled. Each `/ask` request can execute one tool at most, and each Gemini request makes one attempt.
 
 Invalid HTTP input returns 422. Provider rate limits return 429 and timeouts return 504. Invalid tool requests, repeated tool requests, and failed or empty provider responses return 502. Database failures and invalid or missing settings return 503.
 
 Logs record selected registered tools, execution status, tool latency, and overall latency and HTTP status. Request logs include token counts for each returned Gemini turn and totals where counts are available. Logs omit prompts, tool arguments, tool results, provider error bodies, answers, and API keys.
 
 Run the mocked provider tests with `make test-unit ARGS="-k ask -v"`. Run `make test` for the full suite, including real PostgreSQL reads with Gemini mocked.
+
+### Use the Telegram bot
+
+The bot runs separately from FastAPI. It receives updates through Telegram long polling, checks the sender's numeric Telegram user ID, and sends authorized text to `POST /ask` over async HTTP. FastAPI still handles Gemini and PostgreSQL. The bot handles `/start` and `/help` locally, refreshes the typing indicator while it waits, and sends long answers as multiple plain text messages. It accepts private chats only.
+
+Create a bot with [BotFather](https://core.telegram.org/bots/tutorial#obtain-your-bot-token) and set these values in your local `.env` file:
+
+```dotenv
+TELEGRAM_BOT_TOKEN=your-bot-token
+TELEGRAM_ALLOWED_USER_IDS=123456789,987654321
+```
+
+Replace the example IDs with the numeric user IDs you want to allow. Both settings are required. Keep the token private and run only one poller per bot token. `ASK_TIMEOUT_SECONDS` defaults to 75 seconds for the entire `/ask` HTTP request. For a local process, `ASK_API_URL` defaults to `http://127.0.0.1:8000/ask`.
+
+**Local process.** Start PostgreSQL and apply the migrations as shown above. Start FastAPI with `make run` in one terminal, then run the bot in a second terminal:
+
+```sh
+uv run --locked --env-file .env telegram-bot
+```
+
+**Docker Compose.** Configure the bot variables above plus `PGPASSWORD` and `GEMINI_API_KEY`. The optional `telegram` profile starts FastAPI and the bot alongside PostgreSQL. Apply migrations before starting the services:
+
+```sh
+docker compose up -d --wait db
+docker compose --profile telegram run --rm --build api alembic upgrade head
+docker compose --profile telegram up -d --build telegram-bot
+docker compose logs -f telegram-bot
+```
+
+The bot container uses `http://api:8000/ask` on the Compose network. The API container does not publish a host port. In Telegram, open a private chat with your bot, send `/start`, then send a question from an allowed account.
+
+Run `make test-unit ARGS="-k telegram_bot"` to test the bot with Telegram and the `/ask` HTTP endpoint mocked. No bot token or Gemini key is required for the tests.
 
 ### Use the fetcher from Python
 

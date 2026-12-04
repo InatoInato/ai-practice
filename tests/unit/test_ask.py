@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from decimal import Decimal
 from unittest.mock import Mock
 
 import httpx
@@ -75,8 +76,15 @@ def test_success_sends_model_system_instruction_and_timeout(client, provider, ca
     for name in ("get_inventory_stats", "get_low_stock"):
         assert declarations[name]["parameters_json_schema"]["properties"] == {}
     search_schema = declarations["search_products"]["parameters_json_schema"]
-    assert search_schema["required"] == ["name"]
+    assert not search_schema.get("required")
     assert search_schema["properties"]["name"]["type"] == "string"
+    assert search_schema["properties"]["category"]["type"] == "string"
+    assert search_schema["properties"]["min_price"]["type"] == "number"
+    assert search_schema["properties"]["max_price"]["type"] == "number"
+    assert search_schema["properties"]["min_stock"]["type"] == "integer"
+    assert search_schema["properties"]["max_stock"]["type"] == "integer"
+    for field in ("min_price", "max_price", "min_stock", "max_stock"):
+        assert search_schema["properties"][f"{field}_inclusive"]["type"] == "boolean"
     assert search_schema["additionalProperties"] is False
     assert handler.call_count == 1
     for tool in tool_handlers.values():
@@ -272,8 +280,12 @@ def tool_handlers(monkeypatch):
     ("get_inventory_stats", None, {}, {"total_products": 3, "total_inventory_value": "12.3400"}),
     ("search_products", {"name": "  Lens  "}, {"name": "Lens"}, {
         "products": [{"id": 1, "title": "Camera lens", "price": "12.3400", "stock": 9}],
+        "total_count": 1,
         "truncated": False,
     }),
+    ("search_products", {"min_price": 10000, "min_price_inclusive": False}, {
+        "min_price": Decimal("10000"), "min_price_inclusive": False,
+    }, {"products": [], "total_count": 0, "truncated": False}),
     ("get_low_stock", {}, {}, {"products": [], "truncated": False}),
 ])
 def test_tool_dispatch_preserves_context_and_logs_both_turns(
@@ -322,7 +334,8 @@ def test_tool_dispatch_preserves_context_and_logs_both_turns(
 
 @pytest.mark.parametrize("name,args", [
     ("unregistered-" + FAKE_API_KEY, {}),
-    ("search_products", {}),
+    ("search_products", {"min_price_inclusive": False}),
+    ("search_products", {"max_stock_inclusive": True}),
     ("search_products", {"name": " \t "}),
     ("search_products", {"name": "x" * 201}),
     ("search_products", {"name": 12}),
@@ -330,6 +343,18 @@ def test_tool_dispatch_preserves_context_and_logs_both_turns(
     ("search_products", ["Lens"]),
     ("search_products", {"name": "a\0b"}),
     ("search_products", {"name": "Lens", "extra": FAKE_API_KEY}),
+    ("search_products", {"category": "  "}),
+    ("search_products", {"min_price": -1}),
+    ("search_products", {"min_price": True}),
+    ("search_products", {"max_price": "NaN"}),
+    ("search_products", {"max_price": "Infinity"}),
+    ("search_products", {"min_price": "1e101"}),
+    ("search_products", {"min_price": 12, "max_price": 11.99}),
+    ("search_products", {"min_price": 1, "min_price_inclusive": "false"}),
+    ("search_products", {"min_stock": -1}),
+    ("search_products", {"min_stock": 1.5}),
+    ("search_products", {"max_stock": 2**63}),
+    ("search_products", {"min_stock": 5, "max_stock": 2}),
     ("get_low_stock", {"threshold": 25}),
     ("get_inventory_stats", {"extra": FAKE_API_KEY}),
 ])

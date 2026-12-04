@@ -21,9 +21,9 @@ def test_initial_migration_keeps_existing_products(postgres_engine, migration_co
     command.check(migration_config)
 
     with postgres_engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT * FROM products").one() == (
-            1, "Saved before Alembic", Decimal("19.99"), 5
+        assert connection.exec_driver_sql("SELECT id, title, price, stock, category FROM products").one() == (
+            1, "Saved before Alembic", Decimal("19.99"), 5, None
         )
         assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
-            "0001_products"
+            "0002_product_category"
         )

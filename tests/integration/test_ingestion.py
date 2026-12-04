@@ -59,3 +59,17 @@ def test_database_upserts_repeated_ids_within_one_batch(postgres):
     assert postgres.exec_driver_sql("SELECT id, title, stock FROM products").all() == [
         (1, "Last version", 3)
     ]
+
+
+def test_ingestion_stores_category_and_preserves_it_when_omitted(mock_api, postgres):
+    api_product = dict(VALID_PRODUCT, category="furniture")
+    mock_api(lambda request: httpx.Response(200, json={"products": [api_product], "total": 1}))
+
+    assert fetcher.main() == 0
+    assert postgres.exec_driver_sql("SELECT category FROM products").scalar_one() == "furniture"
+    api_product["category"] = "Home-Goods"
+    assert fetcher.main() == 0
+    assert postgres.exec_driver_sql("SELECT category FROM products").scalar_one() == "Home-Goods"
+    del api_product["category"]
+    assert fetcher.main() == 0
+    assert postgres.exec_driver_sql("SELECT category FROM products").scalar_one() == "Home-Goods"
